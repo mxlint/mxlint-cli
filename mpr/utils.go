@@ -127,10 +127,18 @@ func convertBsonAToSliceInterface(data bson.A) []interface{} {
 		switch v := element.(type) {
 		case int32:
 			continue
-		case string:
+		case string, int, int64, float64, bool:
+			// Primitive list items, e.g. the int64 coordinates in
+			// Microflows$OrthogonalPath.SegmentPositions (manually bent flow lines).
 			result = append(result, v)
+		case bson.M:
+			result = append(result, bsonToMap(v))
+		case bson.A:
+			result = append(result, convertBsonAToSliceInterface(v))
+		case nil:
+			result = append(result, nil)
 		default:
-			result = append(result, bsonToMap(element.(bson.M)))
+			fmt.Printf("Unknown list element type encountered: %T\n", element)
 		}
 	}
 	return result
