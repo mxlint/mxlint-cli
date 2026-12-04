@@ -102,29 +102,9 @@ func runJavaScriptTestCases(rule Rule) error {
 	}
 
 	for _, testCase := range testCases {
-		var input map[string]interface{}
-		var allow bool
-
-		// Handle different map types based on YAML parser
-		switch tcMap := testCase.(type) {
-		case map[interface{}]interface{}:
-			// For yaml.v2
-			input = convertToStringKeyMap(tcMap["input"].(map[interface{}]interface{}))
-			allow = tcMap["allow"].(bool)
-		case map[string]interface{}:
-			// For yaml.v3
-			inputVal := tcMap["input"]
-			switch inputMap := inputVal.(type) {
-			case map[interface{}]interface{}:
-				input = convertToStringKeyMap(inputMap)
-			case map[string]interface{}:
-				input = inputMap
-			default:
-				return fmt.Errorf("unexpected input type: %T", inputVal)
-			}
-			allow = tcMap["allow"].(bool)
-		default:
-			return fmt.Errorf("unexpected testCase type: %T", testCase)
+		input, allow, name, err := parseRuleTestCase(testCase)
+		if err != nil {
+			return err
 		}
 
 		// Use the directory containing the rule file as the working directory
@@ -132,49 +112,37 @@ func runJavaScriptTestCases(rule Rule) error {
 		vm := setupJavascriptVM(workingDirectory, workingDirectory)
 		_, err = vm.RunString(string(ruleContent))
 		if err != nil {
-			panic(err)
+			return fmt.Errorf("failed to load javascript rule %s: %w", rule.Path, err)
 		}
 
 		ruleFunction, ok := sobek.AssertFunction(vm.Get("rule"))
 		if !ok {
-			panic("rule(...) function not found")
+			return fmt.Errorf("rule(...) function not found in %s", rule.Path)
 		}
 
 		res, err := ruleFunction(sobek.Undefined(), vm.ToValue(input))
 		if err != nil {
-			panic(err)
+			return fmt.Errorf("FAIL %s: rule() raised error: %w", name, err)
 		}
 
-		rs := res.Export().(map[string]interface{})
+		exported := res.Export()
+		rs, ok := exported.(map[string]interface{})
+		if !ok {
+			return fmt.Errorf("FAIL %s: rule returned unexpected type %T", name, exported)
+		}
 
-		result := rs["allow"].(bool)
-		errors := rs["errors"].([]interface{})
-
-		// Get the test case name
-		var name string
-		switch tcMap := testCase.(type) {
-		case map[interface{}]interface{}:
-			if n, ok := tcMap["name"].(string); ok {
-				name = n
-			} else {
-				name = "unnamed test"
-			}
-		case map[string]interface{}:
-			if n, ok := tcMap["name"].(string); ok {
-				name = n
-			} else {
-				name = "unnamed test"
-			}
+		result, errors, parseErr := parseRuleResult(rs)
+		if parseErr != nil {
+			return fmt.Errorf("FAIL %s: %w", name, parseErr)
 		}
 
 		if result != allow {
-			for _, error := range errors {
-				log.Errorf("Error: %s", error)
+			for _, errorMsg := range errors {
+				log.Errorf("Error: %s", errorMsg)
 			}
 			return fmt.Errorf("FAIL %s: Expected %v, got: %v", name, allow, result)
-		} else {
-			log.Infof("PASS  %s ", name)
 		}
+		log.Infof("PASS  %s ", name)
 	}
 
 	return nil
@@ -201,29 +169,9 @@ func runRegoTestCases(rule Rule) error {
 	regoContent := quoteRegoMetadataRulenumber(string(regoFile))
 
 	for _, testCase := range testCases {
-		var input map[string]interface{}
-		var allow bool
-
-		// Handle different map types based on YAML parser
-		switch tcMap := testCase.(type) {
-		case map[interface{}]interface{}:
-			// For yaml.v2
-			input = convertToStringKeyMap(tcMap["input"].(map[interface{}]interface{}))
-			allow = tcMap["allow"].(bool)
-		case map[string]interface{}:
-			// For yaml.v3
-			inputVal := tcMap["input"]
-			switch inputMap := inputVal.(type) {
-			case map[interface{}]interface{}:
-				input = convertToStringKeyMap(inputMap)
-			case map[string]interface{}:
-				input = inputMap
-			default:
-				return fmt.Errorf("unexpected input type: %T", inputVal)
-			}
-			allow = tcMap["allow"].(bool)
-		default:
-			return fmt.Errorf("unexpected testCase type: %T", testCase)
+		input, allow, name, err := parseRuleTestCase(testCase)
+		if err != nil {
+			return err
 		}
 
 		ctx := context.Background()
@@ -237,36 +185,27 @@ func runRegoTestCases(rule Rule) error {
 
 		rs, err := r.Eval(ctx)
 		if err != nil {
-			log.Fatal(err)
-			return err
+			return fmt.Errorf("FAIL %s: rego eval error: %w", name, err)
 		}
 
 		log.Debugf("Result: %v", rs)
+		if len(rs) == 0 || len(rs[0].Expressions) == 0 {
+			return fmt.Errorf("FAIL %s: rego returned empty result", name)
+		}
 
-		result := rs[0].Expressions[0].Value.(bool)
-
-		// Get the test case name
-		var name string
-		switch tcMap := testCase.(type) {
-		case map[interface{}]interface{}:
-			if n, ok := tcMap["name"].(string); ok {
-				name = n
-			} else {
-				name = "unnamed test"
-			}
-		case map[string]interface{}:
-			if n, ok := tcMap["name"].(string); ok {
-				name = n
-			} else {
-				name = "unnamed test"
-			}
+		result, ok := rs[0].Expressions[0].Value.(bool)
+		if !ok {
+			return fmt.Errorf("FAIL %s: rego allow result has unexpected type %T", name, rs[0].Expressions[0].Value)
 		}
 
 		if result != allow {
 			log.Errorf("FAIL %s: Expected: %v, got: %v", name, allow, result)
-			errors := rs[0].Expressions[1].Value.([]interface{})
-			for _, error := range errors {
-				log.Errorf("Error: %s", error)
+			if len(rs[0].Expressions) > 1 {
+				if errors, ok := rs[0].Expressions[1].Value.([]interface{}); ok {
+					for _, errorMsg := range errors {
+						log.Errorf("Error: %s", errorMsg)
+					}
+				}
 			}
 			return fmt.Errorf("FAIL %s: Expected: %v, got: %v", name, allow, result)
 		}
@@ -275,6 +214,48 @@ func runRegoTestCases(rule Rule) error {
 	}
 
 	return nil
+}
+
+func parseRuleTestCase(testCase interface{}) (input map[string]interface{}, allow bool, name string, err error) {
+	name = "unnamed test"
+
+	switch tcMap := testCase.(type) {
+	case map[interface{}]interface{}:
+		if n, ok := tcMap["name"].(string); ok {
+			name = n
+		}
+		inputRaw, ok := tcMap["input"].(map[interface{}]interface{})
+		if !ok {
+			return nil, false, name, fmt.Errorf("test case %q: input must be an object", name)
+		}
+		input = convertToStringKeyMap(inputRaw)
+		allow, ok = tcMap["allow"].(bool)
+		if !ok {
+			return nil, false, name, fmt.Errorf("test case %q: allow must be a boolean", name)
+		}
+	case map[string]interface{}:
+		if n, ok := tcMap["name"].(string); ok {
+			name = n
+		}
+		inputVal := tcMap["input"]
+		switch inputMap := inputVal.(type) {
+		case map[interface{}]interface{}:
+			input = convertToStringKeyMap(inputMap)
+		case map[string]interface{}:
+			input = inputMap
+		default:
+			return nil, false, name, fmt.Errorf("test case %q: unexpected input type: %T", name, inputVal)
+		}
+		var ok bool
+		allow, ok = tcMap["allow"].(bool)
+		if !ok {
+			return nil, false, name, fmt.Errorf("test case %q: allow must be a boolean", name)
+		}
+	default:
+		return nil, false, name, fmt.Errorf("unexpected testCase type: %T", testCase)
+	}
+
+	return input, allow, name, nil
 }
 
 // convertToStringKeyMap converts a map[interface{}]interface{} to map[string]interface{}
@@ -344,7 +325,10 @@ func readTestCases(testFilePath string) ([]interface{}, error) {
 		log.Errorf("Failed to decode test file %s: %v", testFilePath, err)
 		return nil, err
 	}
-	testCases := data["TestCases"].([]interface{})
+	rawCases, ok := data["TestCases"].([]interface{})
+	if !ok {
+		return nil, fmt.Errorf("test file %s: TestCases must be an array", testFilePath)
+	}
 
-	return testCases, nil
+	return rawCases, nil
 }

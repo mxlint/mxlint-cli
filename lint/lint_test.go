@@ -28,7 +28,7 @@ func TestEvalTestsuite_Rego(t *testing.T) {
 			t.Fatalf("Failed to parse rule metadata: %v", err)
 		}
 
-		result, err := evalTestsuite(*rule, "./../resources/modelsource-v1", false, false, nil, nil)
+		result, _, err := evalTestsuite(*rule, "./../resources/modelsource-v1", false, false, nil, nil)
 		if err != nil {
 			t.Fatalf("Failed to evaluate testsuite: %v", err)
 		}
@@ -81,7 +81,7 @@ errors contains "Always fails"
 			Language:    LanguageRego,
 		}
 
-		result, err := evalTestsuite(rule, tempDir, false, false, nil, nil)
+		result, _, err := evalTestsuite(rule, tempDir, false, false, nil, nil)
 		if err != nil {
 			t.Fatalf("Failed to evaluate testsuite: %v", err)
 		}
@@ -99,7 +99,7 @@ func TestEvalTestsuite_Javascript(t *testing.T) {
 			t.Fatalf("Failed to parse rule metadata: %v", err)
 		}
 
-		result, err := evalTestsuite(*rule, "./../resources/modelsource-v1", false, false, nil, nil)
+		result, _, err := evalTestsuite(*rule, "./../resources/modelsource-v1", false, false, nil, nil)
 		if err != nil {
 			t.Fatalf("Failed to evaluate testsuite: %v", err)
 		}
@@ -148,7 +148,7 @@ function rule(input) {
 			Language:    LanguageJavascript,
 		}
 
-		result, err := evalTestsuite(rule, tempDir, false, false, nil, nil)
+		result, _, err := evalTestsuite(rule, tempDir, false, false, nil, nil)
 		if err != nil {
 			t.Fatalf("Failed to evaluate testsuite: %v", err)
 		}
@@ -166,7 +166,7 @@ func TestEvalTestsuite_Typescript(t *testing.T) {
 			t.Fatalf("Failed to parse rule metadata: %v", err)
 		}
 
-		result, err := evalTestsuite(*rule, "./../resources/modelsource-v1", false, false, nil, nil)
+		result, _, err := evalTestsuite(*rule, "./../resources/modelsource-v1", false, false, nil, nil)
 		if err != nil {
 			t.Fatalf("Failed to evaluate testsuite: %v", err)
 		}
@@ -217,7 +217,7 @@ Name: "Test"
 	}
 
 	t.Run("documentation noqa is ignored", func(t *testing.T) {
-		result, err := evalTestsuite(rule, tempDir, false, false, nil, nil)
+		result, _, err := evalTestsuite(rule, tempDir, false, false, nil, nil)
 		if err != nil {
 			t.Fatalf("Failed to evaluate testsuite: %v", err)
 		}
@@ -231,7 +231,7 @@ Name: "Test"
 	})
 
 	t.Run("ignoreNoqa has no effect on documentation skip", func(t *testing.T) {
-		result, err := evalTestsuite(rule, tempDir, true, false, nil, nil)
+		result, _, err := evalTestsuite(rule, tempDir, true, false, nil, nil)
 		if err != nil {
 			t.Fatalf("Failed to evaluate testsuite: %v", err)
 		}
@@ -289,7 +289,7 @@ function rule(input) {
 		Language:    LanguageJavascript,
 	}
 
-	result, err := evalTestsuite(rule, tempDir, false, false, nil, nil)
+	result, _, err := evalTestsuite(rule, tempDir, false, false, nil, nil)
 	if err != nil {
 		t.Fatalf("Failed to evaluate testsuite: %v", err)
 	}
@@ -479,18 +479,27 @@ function rule(input) {
 		}
 	})
 
-	t.Run("returns error for javascript rule missing metadata", func(t *testing.T) {
+	t.Run("soft-skips javascript rule missing metadata", func(t *testing.T) {
 		tempDir := t.TempDir()
 		if err := os.WriteFile(filepath.Join(tempDir, "broken.js"), []byte("function rule(input) { return { allow: true, errors: [] }; }"), 0644); err != nil {
 			t.Fatalf("Failed to write broken js file: %v", err)
 		}
 
-		_, err := ReadRulesMetadata(tempDir)
-		if err == nil {
-			t.Fatal("Expected ReadRulesMetadata to fail for javascript rule without metadata")
+		loaded, err := readRulesMetadataWithDiagnostics(tempDir)
+		if err != nil {
+			t.Fatalf("Expected soft-load to succeed, got: %v", err)
 		}
-		if !strings.Contains(err.Error(), "metadata object not defined") {
-			t.Fatalf("Expected metadata error, got: %v", err)
+		if len(loaded.Rules) != 0 {
+			t.Fatalf("Expected broken rule to be skipped, got %d rules", len(loaded.Rules))
+		}
+		if len(loaded.Diagnostics) != 1 {
+			t.Fatalf("Expected 1 RULE_LOAD diagnostic, got %d", len(loaded.Diagnostics))
+		}
+		if loaded.Diagnostics[0].Code != DiagnosticCodeRuleLoad {
+			t.Fatalf("Expected RULE_LOAD diagnostic, got %s", loaded.Diagnostics[0].Code)
+		}
+		if !strings.Contains(loaded.Diagnostics[0].Message, "metadata object not defined") {
+			t.Fatalf("Expected metadata error in diagnostic, got: %s", loaded.Diagnostics[0].Message)
 		}
 	})
 }
@@ -598,7 +607,7 @@ function rule(input) {
 			Language:    LanguageJavascript,
 		}
 
-		result, err := evalTestsuite(rule, tempDir, false, false, nil, nil)
+		result, _, err := evalTestsuite(rule, tempDir, false, false, nil, nil)
 		if err != nil {
 			t.Fatalf("Expected testsuite evaluation to succeed, got: %v", err)
 		}
@@ -654,7 +663,7 @@ function rule(input) {
 		Language:    LanguageJavascript,
 	}
 
-	result, err := evalTestsuite(rule, tempDir, false, false, nil, nil)
+	result, _, err := evalTestsuite(rule, tempDir, false, false, nil, nil)
 	if err != nil {
 		t.Fatalf("Failed to evaluate testsuite: %v", err)
 	}
@@ -697,7 +706,7 @@ function rule(input) {
 		Language:    LanguageJavascript,
 	}
 
-	result, err := evalTestsuite(rule, tempDir, false, false, nil, nil)
+	result, _, err := evalTestsuite(rule, tempDir, false, false, nil, nil)
 	if err != nil {
 		t.Fatalf("Failed to evaluate testsuite: %v", err)
 	}
@@ -751,7 +760,7 @@ function rule(input) {
 		Language:    LanguageJavascript,
 	}
 
-	result, err := evalTestsuite(rule, tempDir, false, false, nil, nil)
+	result, _, err := evalTestsuite(rule, tempDir, false, false, nil, nil)
 	if err != nil {
 		t.Fatalf("Failed to evaluate testsuite: %v", err)
 	}

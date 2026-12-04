@@ -101,6 +101,29 @@ func TestGetMxModules(t *testing.T) {
 			},
 			expected: 0,
 		},
+		{
+			name: "skips modules with missing name",
+			units: []MxUnit{
+				{
+					UnitID:          "1",
+					ContainerID:     "0",
+					ContainmentName: "Modules",
+					Contents: map[string]interface{}{
+						"$ID": "1",
+					},
+				},
+				{
+					UnitID:          "2",
+					ContainerID:     "0",
+					ContainmentName: "Modules",
+					Contents: map[string]interface{}{
+						"Name": 123,
+						"$ID":  "2",
+					},
+				},
+			},
+			expected: 0,
+		},
 	}
 
 	for _, tt := range tests {
@@ -815,6 +838,30 @@ func TestGetMxDocuments(t *testing.T) {
 			folders:      folders,
 			expectedDocs: 2,
 		},
+		{
+			name: "skips documents with missing type",
+			units: []MxUnit{
+				{
+					UnitID:          "doc-bad",
+					ContainerID:     "module1",
+					ContainmentName: "Documents",
+					Contents: map[string]interface{}{
+						"Name": "BrokenDocument",
+					},
+				},
+				{
+					UnitID:          "doc-ok",
+					ContainerID:     "module1",
+					ContainmentName: "Documents",
+					Contents: map[string]interface{}{
+						"Name":  "OkDocument",
+						"$Type": "Pages$Page",
+					},
+				},
+			},
+			folders:      folders,
+			expectedDocs: 1,
+		},
 	}
 
 	for _, tt := range tests {
@@ -827,7 +874,7 @@ func TestGetMxDocuments(t *testing.T) {
 				t.Errorf("getMxDocuments() returned %v documents, want %v", len(documents), tt.expectedDocs)
 			}
 			// Verify document properties
-			if len(documents) > 0 {
+			if tt.name == "documents extracted" && len(documents) > 0 {
 				if documents[0].Name != "TestDocument" {
 					t.Errorf("getMxDocuments() first document name = %v, want TestDocument", documents[0].Name)
 				}

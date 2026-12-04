@@ -62,38 +62,39 @@ func evalTestcase_Rego(rulePath string, queryString string, inputFilePath string
 	r := rego.New(regoOptions...)
 
 	rs, err := r.Eval(ctx)
-	if err != nil {
-		log.Fatal(err)
-		return nil, err
-	}
 	duration := time.Since(startTime)
-
-	var failure *Failure = nil
+	durationSeconds := float64(duration.Nanoseconds()) / 1e9
+	if err != nil {
+		msg := fmt.Sprintf("Error evaluating rego rule %s for inputfile %s: %v", rulePath, inputFilePath, err)
+		log.Error(msg)
+		return runtimeTestcase(inputFilePath, durationSeconds, msg), nil
+	}
 
 	log.Debugf("Result: %v", rs)
-	rsmap := rs[0].Expressions[0].Value.(map[string]interface{})
-	result := rsmap["allow"].(bool)
-	errors, ok := rsmap["errors"].([]interface{})
-
-	if !ok || errors == nil {
-		errors = []interface{}{}
+	if len(rs) == 0 || len(rs[0].Expressions) == 0 {
+		msg := fmt.Sprintf("Rego rule %s returned empty result for inputfile %s", rulePath, inputFilePath)
+		log.Error(msg)
+		return runtimeTestcase(inputFilePath, durationSeconds, msg), nil
 	}
 
-	if !result {
-		myErrors := make([]string, 0)
-		for _, err := range errors {
-			//log.Warnf("Rule failed: %s", err)
-			myErrors = append(myErrors, fmt.Sprintf("%s", err))
-		}
-		failure = &Failure{
-			Message: strings.Join(myErrors, "\n"),
-			Type:    "AssertionError",
-		}
+	rsmap, ok := rs[0].Expressions[0].Value.(map[string]interface{})
+	if !ok {
+		msg := fmt.Sprintf("Rego rule %s returned unexpected result type %T for inputfile %s (expected object with allow/errors)", rulePath, rs[0].Expressions[0].Value, inputFilePath)
+		log.Error(msg)
+		return runtimeTestcase(inputFilePath, durationSeconds, msg), nil
 	}
+
+	allow, errors, parseErr := parseRuleResult(rsmap)
+	if parseErr != nil {
+		msg := fmt.Sprintf("Invalid result from rego rule %s for inputfile %s: %v", rulePath, inputFilePath, parseErr)
+		log.Error(msg)
+		return runtimeTestcase(inputFilePath, durationSeconds, msg), nil
+	}
+
 	testcase := &Testcase{
 		Name:    inputFilePath,
-		Time:    float64(duration.Nanoseconds()) / 1e9, // convert to seconds
-		Failure: failure,
+		Time:    durationSeconds,
+		Failure: failureFromRuleResult(allow, errors),
 		Skipped: nil,
 	}
 	return testcase, nil
@@ -169,18 +170,29 @@ func parseRuleMetadata_Rego(rulePath string) (*Rule, error) {
 
 		err = yaml.Unmarshal([]byte(yamlContent), &metadata)
 		if err != nil {
-			log.Warnf("Error parsing metadata YAML: %s", err)
-			// continue with empty metadata on parse failure
-		} else {
-			title = metadata.Title
-			description = metadata.Description
-			category = metadata.Custom.Category
-			ruleName = metadata.Custom.RuleName
-			severity = metadata.Custom.Severity
-			ruleNumber = metadata.Custom.RuleNumber
-			remediation = metadata.Custom.Remediation
-			pattern = metadata.Custom.Input
+			return nil, fmt.Errorf("error parsing metadata YAML: %w", err)
 		}
+		title = metadata.Title
+		description = metadata.Description
+		category = metadata.Custom.Category
+		ruleName = metadata.Custom.RuleName
+		severity = metadata.Custom.Severity
+		ruleNumber = metadata.Custom.RuleNumber
+		remediation = metadata.Custom.Remediation
+		pattern = metadata.Custom.Input
+	}
+
+	if strings.TrimSpace(packageName) == "" {
+		return nil, fmt.Errorf("package name is required")
+	}
+	if strings.TrimSpace(title) == "" || strings.TrimSpace(description) == "" {
+		return nil, fmt.Errorf("metadata.title and metadata.description are required")
+	}
+	if strings.TrimSpace(ruleNumber) == "" {
+		return nil, fmt.Errorf("metadata.custom.rulenumber is required")
+	}
+	if strings.TrimSpace(pattern) == "" {
+		return nil, fmt.Errorf("metadata.custom.input is required")
 	}
 
 	rule := &Rule{

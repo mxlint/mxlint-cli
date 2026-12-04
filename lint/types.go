@@ -3,9 +3,10 @@ package lint
 import "encoding/xml"
 
 type TestSuites struct {
-	XMLName    xml.Name    `xml:"testsuites" json:"-"`
-	Testsuites []Testsuite `xml:"testsuite" json:"testsuites"`
-	Rules      []Rule      `xml:"-" json:"rules"`
+	XMLName      xml.Name     `xml:"testsuites" json:"-"`
+	Testsuites   []Testsuite  `xml:"testsuite" json:"testsuites"`
+	Rules        []Rule       `xml:"-" json:"rules"`
+	Diagnostics  []Diagnostic `xml:"-" json:"diagnostics,omitempty"`
 }
 
 type Testsuite struct {
@@ -19,13 +20,13 @@ type Testsuite struct {
 }
 
 type Testcase struct {
-	XMLName   xml.Name `xml:"testcase" json:"-"`
-	Name      string   `xml:"name,attr" json:"name"`
-	Classname string   `xml:"classname,attr,omitempty" json:"classname,omitempty"`
-  OriginalPath string   `xml:"originalPath,attr,omitempty" json:"originalPath,omitempty"`
-	Time      float64  `xml:"time,attr" json:"time"`
-	Failure   *Failure `xml:"failure,omitempty" json:"failure,omitempty"`
-	Skipped   *Skipped `xml:"skipped,omitempty" json:"skipped,omitempty"`
+	XMLName      xml.Name `xml:"testcase" json:"-"`
+	Name         string   `xml:"name,attr" json:"name"`
+	Classname    string   `xml:"classname,attr,omitempty" json:"classname,omitempty"`
+	OriginalPath string   `xml:"originalPath,attr,omitempty" json:"originalPath,omitempty"`
+	Time         float64  `xml:"time,attr" json:"time"`
+	Failure      *Failure `xml:"failure,omitempty" json:"failure,omitempty"`
+	Skipped      *Skipped `xml:"skipped,omitempty" json:"skipped,omitempty"`
 }
 
 type Failure struct {
@@ -38,10 +39,38 @@ type Skipped struct {
 	Message string `xml:"message,attr" json:"message"`
 }
 
+// Diagnostic is a run-level or rule-load issue that is not tied to a document finding.
+type Diagnostic struct {
+	Severity string `json:"severity"` // error | warning
+	Code     string `json:"code"`
+	Message  string `json:"message"`
+	RulePath string `json:"rulePath,omitempty"`
+	File     string `json:"file,omitempty"`
+}
+
 const (
 	LanguageRego       = "rego"
 	LanguageJavascript = "javascript"
 	LanguageTypescript = "typescript"
+)
+
+const (
+	FailureTypeAssertion = "AssertionError"
+	FailureTypeRuntime   = "RuntimeError"
+)
+
+const (
+	DiagnosticSeverityError   = "error"
+	DiagnosticSeverityWarning = "warning"
+)
+
+const (
+	DiagnosticCodeRuleLoad     = "RULE_LOAD"
+	DiagnosticCodeRuleRuntime  = "RULE_RUNTIME"
+	DiagnosticCodeModelExport  = "MODEL_EXPORT"
+	DiagnosticCodeReportIO     = "REPORT_IO"
+	DiagnosticCodeRulePanic    = "RULE_PANIC"
+	DiagnosticCodeRuleEval     = "RULE_EVAL"
 )
 
 type Rule struct {

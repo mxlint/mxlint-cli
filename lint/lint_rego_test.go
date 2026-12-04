@@ -3,6 +3,7 @@ package lint
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -85,8 +86,10 @@ errors contains error if {
 		regoContent := `# METADATA
 # scope: package
 # title: Unquoted Rulenumber Test
+# description: Ensure unquoted rulenumber stays a string
 # custom:
 #  rulenumber: 002_0002
+#  input: .*\.yaml
 package test.unquoted
 
 default allow := true
@@ -122,19 +125,12 @@ default allow := true
 			t.Fatalf("Failed to write test file: %v", err)
 		}
 
-		rule, err := parseRuleMetadata_Rego(regoPath)
-		if err != nil {
-			t.Fatalf("Failed to parse metadata: %v", err)
+		_, err = parseRuleMetadata_Rego(regoPath)
+		if err == nil {
+			t.Fatal("Expected error for missing metadata fields")
 		}
-
-		if rule.PackageName != "test.no_metadata" {
-			t.Errorf("Expected package name 'test.no_metadata', got %q", rule.PackageName)
-		}
-		if rule.Title != "" {
-			t.Errorf("Expected empty title, got %q", rule.Title)
-		}
-		if rule.Language != LanguageRego {
-			t.Errorf("Expected language 'rego', got %q", rule.Language)
+		if !strings.Contains(err.Error(), "metadata.title and metadata.description are required") {
+			t.Fatalf("Expected required metadata error, got: %v", err)
 		}
 	})
 
@@ -157,13 +153,12 @@ default allow := true
 			t.Fatalf("Failed to write test file: %v", err)
 		}
 
-		rule, err := parseRuleMetadata_Rego(regoPath)
-		if err != nil {
-			t.Fatalf("Failed to parse metadata: %v", err)
+		_, err = parseRuleMetadata_Rego(regoPath)
+		if err == nil {
+			t.Fatal("Expected error for empty metadata block")
 		}
-
-		if rule.PackageName != "test.empty_metadata" {
-			t.Errorf("Expected package name 'test.empty_metadata', got %q", rule.PackageName)
+		if !strings.Contains(err.Error(), "metadata.title and metadata.description are required") {
+			t.Fatalf("Expected required metadata error, got: %v", err)
 		}
 	})
 }
