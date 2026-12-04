@@ -28,139 +28,42 @@ func printTestsuite(ts Testsuite) {
 	fmt.Println("")
 }
 
+type rulesLoadResult struct {
+	Rules       []Rule
+	Diagnostics []Diagnostic
+}
+
 // EvalAllWithResults evaluates all rules and returns the results
 // This is similar to EvalAll but returns the results instead of just printing them
 func EvalAllWithResults(rulesPath string, modelSourcePath string, xunitReport string, jsonFile string, ignoreNoqa bool, useCache bool, changedFiles []string) (interface{}, error) {
-	rules, err := ReadRulesMetadata(rulesPath)
-	if err != nil {
+	result, err := evalAllInternal(rulesPath, modelSourcePath, xunitReport, jsonFile, ignoreNoqa, useCache, changedFiles)
+	if err != nil && result.Testsuites == nil && result.Rules == nil && len(result.Diagnostics) == 0 {
 		return nil, err
 	}
-
-	// Create a slice to store results in order
-	testsuites := make([]Testsuite, len(rules))
-
-	// Use a WaitGroup to synchronize goroutines
-	var wg sync.WaitGroup
-
-	// Create a channel to collect errors
-	errChan := make(chan error, len(rules))
-
-	// Create a mutex to safely print testsuites
-	var printMutex sync.Mutex
-
-	originalPathMap := loadOriginalPathMap(modelSourcePath)
-
-	maxConcurrency := effectiveLintConcurrency(len(rules))
-	sem := make(chan struct{}, maxConcurrency)
-
-	// Launch goroutines to evaluate rules in parallel
-	for i, rule := range rules {
-		sem <- struct{}{}
-		wg.Add(1)
-		go func(index int, r Rule) {
-			defer wg.Done()
-			defer func() { <-sem }()
-
-			testsuite, err := evalTestsuite(r, modelSourcePath, ignoreNoqa, useCache, changedFiles, originalPathMap)
-			if err != nil {
-				errChan <- err
-				return
-			}
-
-			// Print with mutex to avoid interleaved output
-			printMutex.Lock()
-			printTestsuite(*testsuite)
-			printMutex.Unlock()
-
-			testsuites[index] = *testsuite
-		}(i, rule)
+	if err != nil {
+		return result, err
 	}
-
-	// Wait for all goroutines to complete
-	wg.Wait()
-	close(errChan)
-
-	// Check if any errors occurred
-	if len(errChan) > 0 {
-		return nil, <-errChan
-	}
-
-	// Calculate total failures
-	failuresCount := 0
-	for _, ts := range testsuites {
-		failuresCount += ts.Failures
-	}
-
-	if xunitReport != "" {
-		file, err := os.Create(xunitReport)
-		if err != nil {
-			panic(err)
-		}
-		defer file.Close()
-
-		encoder := xml.NewEncoder(file)
-		encoder.Indent("", "  ")
-		testsuitesContainer := TestSuites{Testsuites: testsuites}
-		if err := encoder.Encode(testsuitesContainer); err != nil {
-			panic(err)
-		}
-	}
-
-	if jsonFile != "" {
-		file, err := os.Create(jsonFile)
-		if err != nil {
-			panic(err)
-		}
-		defer file.Close()
-
-		encoder := json.NewEncoder(file)
-		encoder.SetIndent("", "  ")
-		testsuitesContainer := TestSuites{Testsuites: testsuites, Rules: rules}
-		if err := encoder.Encode(testsuitesContainer); err != nil {
-			panic(err)
-		}
-	}
-
-	for _, ts := range testsuites {
-		if ts.Failures > 0 {
-			log.Warningf("Rule %s: %d failures", ts.Name, ts.Failures)
-			for _, tc := range ts.Testcases {
-				if tc.Failure != nil {
-					log.Warningf("  Document %s: %s", tc.Name, tc.Failure.Message)
-				}
-			}
-		}
-	}
-
-	// Return the results
-	testsuitesContainer := TestSuites{Testsuites: testsuites, Rules: rules}
-
-	if failuresCount > 0 {
-		return testsuitesContainer, fmt.Errorf("%d failures", failuresCount)
-	} else {
-		log.Infof("Lint summary: All rules passed successfully!")
-		log.Infof("Total rules evaluated: %d", len(rules))
-		log.Infof("Total files checked: %d", countTotalTestcases(testsuites))
-	}
-	return testsuitesContainer, nil
+	return result, nil
 }
 
 func EvalAll(rulesPath string, modelSourcePath string, xunitReport string, jsonFile string, ignoreNoqa bool, useCache bool, changedFiles []string) error {
-	rules, err := ReadRulesMetadata(rulesPath)
+	_, err := evalAllInternal(rulesPath, modelSourcePath, xunitReport, jsonFile, ignoreNoqa, useCache, changedFiles)
+	return err
+}
+
+func evalAllInternal(rulesPath string, modelSourcePath string, xunitReport string, jsonFile string, ignoreNoqa bool, useCache bool, changedFiles []string) (TestSuites, error) {
+	loaded, err := readRulesMetadataWithDiagnostics(rulesPath)
 	if err != nil {
-		return err
+		return TestSuites{Diagnostics: loaded.Diagnostics}, err
 	}
 
-	// Create a slice to store results in order
+	rules := loaded.Rules
+	diagnostics := append([]Diagnostic{}, loaded.Diagnostics...)
+
 	testsuites := make([]Testsuite, len(rules))
+	var diagnosticsMu sync.Mutex
 
-	// Use a WaitGroup to synchronize goroutines
 	var wg sync.WaitGroup
-
-	// Create a channel to collect errors
-	errChan := make(chan error, len(rules))
-
-	// Create a mutex to safely print testsuites
 	var printMutex sync.Mutex
 
 	originalPathMap := loadOriginalPathMap(modelSourcePath)
@@ -168,21 +71,53 @@ func EvalAll(rulesPath string, modelSourcePath string, xunitReport string, jsonF
 	maxConcurrency := effectiveLintConcurrency(len(rules))
 	sem := make(chan struct{}, maxConcurrency)
 
-	// Launch goroutines to evaluate rules in parallel
 	for i, rule := range rules {
 		sem <- struct{}{}
 		wg.Add(1)
 		go func(index int, r Rule) {
 			defer wg.Done()
 			defer func() { <-sem }()
+			defer func() {
+				if recovered := recover(); recovered != nil {
+					msg := fmt.Sprintf("Recovered panic while evaluating rule %s: %v", r.Path, recovered)
+					log.Error(msg)
+					diagnosticsMu.Lock()
+					diagnostics = append(diagnostics, newDiagnostic(DiagnosticSeverityError, DiagnosticCodeRulePanic, msg, r.Path, ""))
+					diagnosticsMu.Unlock()
+					testsuites[index] = Testsuite{
+						Name:     r.Path,
+						Tests:    1,
+						Failures: 1,
+						Testcases: []Testcase{
+							*runtimeTestcase(r.Path, 0, msg),
+						},
+					}
+				}
+			}()
 
-			testsuite, err := evalTestsuite(r, modelSourcePath, ignoreNoqa, useCache, changedFiles, originalPathMap)
-			if err != nil {
-				errChan <- err
+			testsuite, suiteDiagnostics, evalErr := evalTestsuite(r, modelSourcePath, ignoreNoqa, useCache, changedFiles, originalPathMap)
+			if len(suiteDiagnostics) > 0 {
+				diagnosticsMu.Lock()
+				diagnostics = append(diagnostics, suiteDiagnostics...)
+				diagnosticsMu.Unlock()
+			}
+			if evalErr != nil {
+				msg := fmt.Sprintf("Error evaluating rule %s: %v", r.Path, evalErr)
+				log.Error(msg)
+				diagnosticsMu.Lock()
+				diagnostics = append(diagnostics, newDiagnostic(DiagnosticSeverityError, DiagnosticCodeRuleEval, msg, r.Path, ""))
+				diagnosticsMu.Unlock()
+				testsuites[index] = Testsuite{
+					Name:     r.Path,
+					Tests:    1,
+					Failures: 1,
+					Testcases: []Testcase{
+						*runtimeTestcase(r.Path, 0, msg),
+					},
+				}
 				return
 			}
 
-			// Print with mutex to avoid interleaved output
 			printMutex.Lock()
 			printTestsuite(*testsuite)
 			printMutex.Unlock()
@@ -191,48 +126,32 @@ func EvalAll(rulesPath string, modelSourcePath string, xunitReport string, jsonF
 		}(i, rule)
 	}
 
-	// Wait for all goroutines to complete
 	wg.Wait()
-	close(errChan)
 
-	// Check if any errors occurred
-	if len(errChan) > 0 {
-		return <-errChan
-	}
-
-	// Calculate total failures
 	failuresCount := 0
 	for _, ts := range testsuites {
 		failuresCount += ts.Failures
 	}
 
-	if xunitReport != "" {
-		file, err := os.Create(xunitReport)
-		if err != nil {
-			panic(err)
-		}
-		defer file.Close()
+	testsuitesContainer := TestSuites{
+		Testsuites:  testsuites,
+		Rules:       rules,
+		Diagnostics: diagnostics,
+	}
 
-		encoder := xml.NewEncoder(file)
-		encoder.Indent("", "  ")
-		testsuitesContainer := TestSuites{Testsuites: testsuites}
-		if err := encoder.Encode(testsuitesContainer); err != nil {
-			panic(err)
+	if xunitReport != "" {
+		if writeErr := writeXUnitReport(xunitReport, testsuitesContainer); writeErr != nil {
+			msg := fmt.Sprintf("Failed to write xUnit report %s: %v", xunitReport, writeErr)
+			log.Error(msg)
+			testsuitesContainer.Diagnostics = append(testsuitesContainer.Diagnostics, newDiagnostic(DiagnosticSeverityError, DiagnosticCodeReportIO, msg, "", xunitReport))
 		}
 	}
 
 	if jsonFile != "" {
-		file, err := os.Create(jsonFile)
-		if err != nil {
-			panic(err)
-		}
-		defer file.Close()
-
-		encoder := json.NewEncoder(file)
-		encoder.SetIndent("", "  ")
-		testsuitesContainer := TestSuites{Testsuites: testsuites, Rules: rules}
-		if err := encoder.Encode(testsuitesContainer); err != nil {
-			panic(err)
+		if writeErr := writeJSONReport(jsonFile, testsuitesContainer); writeErr != nil {
+			msg := fmt.Sprintf("Failed to write JSON report %s: %v", jsonFile, writeErr)
+			log.Error(msg)
+			testsuitesContainer.Diagnostics = append(testsuitesContainer.Diagnostics, newDiagnostic(DiagnosticSeverityError, DiagnosticCodeReportIO, msg, "", jsonFile))
 		}
 	}
 
@@ -247,21 +166,67 @@ func EvalAll(rulesPath string, modelSourcePath string, xunitReport string, jsonF
 		}
 	}
 
-	if failuresCount > 0 {
-		log.Errorf("Lint summary: Found %d failures:", failuresCount)
-		log.Errorf("Failures by rule:")
-		for _, ts := range testsuites {
-			if ts.Failures > 0 {
-				log.Errorf("- %s: %d failures", ts.Name, ts.Failures)
-			}
+	for _, d := range testsuitesContainer.Diagnostics {
+		if d.Severity == DiagnosticSeverityError {
+			log.Errorf("Diagnostic [%s]: %s", d.Code, d.Message)
+		} else {
+			log.Warningf("Diagnostic [%s]: %s", d.Code, d.Message)
 		}
-		return fmt.Errorf("%d failures", failuresCount)
-	} else {
-		log.Infof("Lint summary: All rules passed successfully!")
-		log.Infof("Total rules evaluated: %d", len(rules))
-		log.Infof("Total files checked: %d", countTotalTestcases(testsuites))
 	}
-	return nil
+
+	hasErrorDiagnostics := hasErrorSeverityDiagnostics(testsuitesContainer.Diagnostics)
+	if failuresCount > 0 || hasErrorDiagnostics {
+		log.Errorf("Lint summary: Found %d failures and %d diagnostics", failuresCount, len(testsuitesContainer.Diagnostics))
+		return testsuitesContainer, fmt.Errorf("%d failures", failuresCount+countErrorDiagnostics(testsuitesContainer.Diagnostics))
+	}
+
+	log.Infof("Lint summary: All rules passed successfully!")
+	log.Infof("Total rules evaluated: %d", len(rules))
+	log.Infof("Total files checked: %d", countTotalTestcases(testsuites))
+	return testsuitesContainer, nil
+}
+
+func writeXUnitReport(path string, suites TestSuites) error {
+	file, err := os.Create(path)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+
+	encoder := xml.NewEncoder(file)
+	encoder.Indent("", "  ")
+	return encoder.Encode(suites)
+}
+
+func writeJSONReport(path string, suites TestSuites) error {
+	file, err := os.Create(path)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+
+	encoder := json.NewEncoder(file)
+	encoder.SetIndent("", "  ")
+	return encoder.Encode(suites)
+}
+
+func hasErrorSeverityDiagnostics(diagnostics []Diagnostic) bool {
+	for _, d := range diagnostics {
+		if d.Severity == DiagnosticSeverityError {
+			return true
+		}
+	}
+	return false
+}
+
+func countErrorDiagnostics(diagnostics []Diagnostic) int {
+	count := 0
+	for _, d := range diagnostics {
+		if d.Severity == DiagnosticSeverityError {
+			count++
+		}
+	}
+	return count
 }
 
 // countTotalTestcases returns the total number of testcases across all testsuites
@@ -273,8 +238,7 @@ func countTotalTestcases(testsuites []Testsuite) int {
 	return count
 }
 
-func evalTestsuite(rule Rule, modelSourcePath string, ignoreNoqa bool, useCache bool, changedFiles []string, originalPathMap map[string]string) (*Testsuite, error) {
-
+func evalTestsuite(rule Rule, modelSourcePath string, ignoreNoqa bool, useCache bool, changedFiles []string, originalPathMap map[string]string) (*Testsuite, []Diagnostic, error) {
 	log.Debugf("evaluating rule %s", rule.Path)
 
 	queryString := "data." + rule.PackageName
@@ -282,51 +246,52 @@ func evalTestsuite(rule Rule, modelSourcePath string, ignoreNoqa bool, useCache 
 	failuresCount := 0
 	skippedCount := 0
 	totalTime := 0.0
+	var diagnostics []Diagnostic
+
 	inputFiles, err := expandPaths(rule.Pattern, modelSourcePath)
 	if err != nil {
-		return nil, err
+		msg := fmt.Sprintf("Invalid input pattern for rule %s: %v", rule.Path, err)
+		diagnostics = append(diagnostics, newDiagnostic(DiagnosticSeverityError, DiagnosticCodeRuleEval, msg, rule.Path, ""))
+		suite := &Testsuite{
+			Name:     rule.Path,
+			Tests:    1,
+			Failures: 1,
+			Testcases: []Testcase{
+				*runtimeTestcase(rule.Path, 0, msg),
+			},
+		}
+		return suite, diagnostics, nil
 	}
 	inputFiles = filterInputFiles(inputFiles, normalizeChangedFilesSet(changedFiles))
-	testcase := &Testcase{}
 
 	for _, inputFile := range inputFiles {
+		var testcase *Testcase
 
-		// Try to load from cache first (but skip cache if ignoreNoqa is true or useCache is false)
-		cacheKey, err := createCacheKey(rule.Path, inputFile)
-		if err != nil {
-			log.Debugf("Error creating cache key: %v", err)
-		} else if useCache && !ignoreNoqa {
+		cacheKey, cacheKeyErr := createCacheKey(rule.Path, inputFile)
+		if cacheKeyErr != nil {
+			log.Debugf("Error creating cache key: %v", cacheKeyErr)
+		}
+
+		if cacheKey != nil && useCache && !ignoreNoqa {
 			cachedTestcase, found := loadCachedTestcase(*cacheKey)
 			if found {
 				testcase = cachedTestcase
 				log.Debugf("Using cached result for %s", inputFile)
 			} else {
-				// Cache miss - evaluate and save to cache
 				testcase, err = evalTestcaseWithCaching(rule, queryString, inputFile, cacheKey, ignoreNoqa, modelSourcePath, useCache)
-				if err != nil {
-					return nil, err
-				}
 			}
-		} else {
-			// useCache is false or ignoreNoqa is true, skip cache and evaluate directly
+		} else if cacheKey != nil {
 			testcase, err = evalTestcaseWithCaching(rule, queryString, inputFile, cacheKey, ignoreNoqa, modelSourcePath, useCache)
-			if err != nil {
-				return nil, err
-			}
+		} else {
+			testcase, err = evalTestcaseDirect(rule, queryString, inputFile, ignoreNoqa, modelSourcePath)
 		}
 
-		// Fallback if cache key creation failed
-		if cacheKey == nil {
-			if rule.Language == LanguageRego {
-				testcase, err = evalTestcase_Rego(rule.Path, queryString, inputFile, rule.RuleNumber, ignoreNoqa, modelSourcePath)
-			} else if rule.Language == LanguageJavascript {
-				testcase, err = evalTestcase_Javascript(rule.Path, inputFile, rule.RuleNumber, ignoreNoqa, modelSourcePath)
-			} else if rule.Language == LanguageTypescript {
-				testcase, err = evalTestcase_Typescript(rule.Path, inputFile, rule.RuleNumber, ignoreNoqa, modelSourcePath)
-			}
-			if err != nil {
-				return nil, err
-			}
+		if err != nil {
+			msg := fmt.Sprintf("Error evaluating %s against %s: %v", rule.Path, inputFile, err)
+			log.Error(msg)
+			diagnostics = append(diagnostics, newDiagnostic(DiagnosticSeverityError, DiagnosticCodeRuleEval, msg, rule.Path, inputFile))
+			testcase = runtimeTestcase(inputFile, 0, msg)
+			err = nil
 		}
 
 		// Normalize testcase name for output consistency regardless of cache source.
@@ -342,7 +307,6 @@ func evalTestsuite(rule Rule, modelSourcePath string, ignoreNoqa bool, useCache 
 		}
 
 		totalTime += testcase.Time
-
 		testcases = append(testcases, *testcase)
 	}
 
@@ -361,29 +325,32 @@ func evalTestsuite(rule Rule, modelSourcePath string, ignoreNoqa bool, useCache 
 		Testcases: testcases,
 	}
 
-	return testsuite, nil
+	return testsuite, diagnostics, nil
+}
+
+func evalTestcaseDirect(rule Rule, queryString string, inputFile string, ignoreNoqa bool, modelSourcePath string) (*Testcase, error) {
+	if rule.Language == LanguageRego {
+		return evalTestcase_Rego(rule.Path, queryString, inputFile, rule.RuleNumber, ignoreNoqa, modelSourcePath)
+	}
+	if rule.Language == LanguageJavascript {
+		return evalTestcase_Javascript(rule.Path, inputFile, rule.RuleNumber, ignoreNoqa, modelSourcePath)
+	}
+	if rule.Language == LanguageTypescript {
+		return evalTestcase_Typescript(rule.Path, inputFile, rule.RuleNumber, ignoreNoqa, modelSourcePath)
+	}
+	return nil, fmt.Errorf("unsupported rule language %q", rule.Language)
 }
 
 // evalTestcaseWithCaching evaluates a testcase and saves the result to cache
 func evalTestcaseWithCaching(rule Rule, queryString string, inputFile string, cacheKey *CacheKey, ignoreNoqa bool, modelSourcePath string, useCache bool) (*Testcase, error) {
-	var testcase *Testcase
-	var err error
-
-	if rule.Language == LanguageRego {
-		testcase, err = evalTestcase_Rego(rule.Path, queryString, inputFile, rule.RuleNumber, ignoreNoqa, modelSourcePath)
-	} else if rule.Language == LanguageJavascript {
-		testcase, err = evalTestcase_Javascript(rule.Path, inputFile, rule.RuleNumber, ignoreNoqa, modelSourcePath)
-	} else if rule.Language == LanguageTypescript {
-		testcase, err = evalTestcase_Typescript(rule.Path, inputFile, rule.RuleNumber, ignoreNoqa, modelSourcePath)
-	}
-
+	testcase, err := evalTestcaseDirect(rule, queryString, inputFile, ignoreNoqa, modelSourcePath)
 	if err != nil {
 		return nil, err
 	}
 
 	// Only save to cache when useCache is true and ignoreNoqa is false
 	// When ignoreNoqa is true, the result might differ from the normal behavior
-	if useCache && !ignoreNoqa {
+	if useCache && !ignoreNoqa && cacheKey != nil {
 		if cacheErr := saveCachedTestcase(*cacheKey, testcase); cacheErr != nil {
 			log.Debugf("Error saving to cache: %v", cacheErr)
 			// Don't fail the evaluation if cache save fails
@@ -412,36 +379,55 @@ func formatTestcaseName(inputFilePath string, modelSourcePath string) string {
 }
 
 func ReadRulesMetadata(rulesPath string) ([]Rule, error) {
-	rules := make([]Rule, 0)
+	loaded, err := readRulesMetadataWithDiagnostics(rulesPath)
+	if err != nil {
+		return nil, err
+	}
+	return loaded.Rules, nil
+}
+
+func readRulesMetadataWithDiagnostics(rulesPath string) (rulesLoadResult, error) {
+	result := rulesLoadResult{
+		Rules:       make([]Rule, 0),
+		Diagnostics: make([]Diagnostic, 0),
+	}
+
 	walkErr := filepath.Walk(rulesPath, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
 			return err
 		}
-		if !info.IsDir() && !strings.HasSuffix(info.Name(), "_test.rego") && strings.HasSuffix(info.Name(), ".rego") {
-			rule, err := parseRuleMetadata_Rego(path)
-			if err != nil {
-				return fmt.Errorf("failed to parse rego rule metadata for %s: %w", path, err)
-			}
-			rules = append(rules, *rule)
+		if info.IsDir() {
+			return nil
 		}
-		if !info.IsDir() && !strings.HasSuffix(info.Name(), "_test.js") && strings.HasSuffix(info.Name(), ".js") {
-			rule, err := parseRuleMetadata_Javascript(path)
-			if err != nil {
-				return fmt.Errorf("failed to parse javascript rule metadata for %s: %w", path, err)
-			}
-			rules = append(rules, *rule)
+
+		name := info.Name()
+		var (
+			rule     *Rule
+			parseErr error
+		)
+
+		switch {
+		case !strings.HasSuffix(name, "_test.rego") && strings.HasSuffix(name, ".rego"):
+			rule, parseErr = parseRuleMetadata_Rego(path)
+		case !strings.HasSuffix(name, "_test.js") && strings.HasSuffix(name, ".js"):
+			rule, parseErr = parseRuleMetadata_Javascript(path)
+		case !strings.HasSuffix(name, "_test.ts") && strings.HasSuffix(name, ".ts"):
+			rule, parseErr = parseRuleMetadata_Typescript(path)
+		default:
+			return nil
 		}
-		if !info.IsDir() && !strings.HasSuffix(info.Name(), "_test.ts") && strings.HasSuffix(info.Name(), ".ts") {
-			rule, err := parseRuleMetadata_Typescript(path)
-			if err != nil {
-				return fmt.Errorf("failed to parse typescript rule metadata for %s: %w", path, err)
-			}
-			rules = append(rules, *rule)
+
+		if parseErr != nil {
+			msg := fmt.Sprintf("failed to parse rule metadata for %s: %v", path, parseErr)
+			log.Warningf("%s", msg)
+			result.Diagnostics = append(result.Diagnostics, newDiagnostic(DiagnosticSeverityError, DiagnosticCodeRuleLoad, msg, path, path))
+			return nil
 		}
+		result.Rules = append(result.Rules, *rule)
 		return nil
 	})
 	if walkErr != nil {
-		return nil, walkErr
+		return result, walkErr
 	}
-	return rules, nil
+	return result, nil
 }

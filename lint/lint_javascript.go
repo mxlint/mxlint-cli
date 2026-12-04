@@ -249,58 +249,51 @@ func evalTestcase_Javascript(rulePath string, inputFilePath string, ruleNumber s
 	allowedRoot := resolveAllowedRoot(modelSourcePath)
 	vm := setupJavascriptVM(workingDirectory, allowedRoot)
 	_, err = vm.RunString(string(ruleContent))
+	duration := time.Since(startTime)
+	durationSeconds := float64(duration.Nanoseconds()) / 1e9
 	if err != nil {
-		panic(err)
+		msg := fmt.Sprintf("Error loading javascript rule %s for inputfile %s: %v", rulePath, inputFilePath, err)
+		log.Error(msg)
+		return runtimeTestcase(inputFilePath, durationSeconds, msg), nil
 	}
 
 	ruleFunction, ok := sobek.AssertFunction(vm.Get("rule"))
 	if !ok {
-		panic("rule(...) function not found in rule file: " + rulePath)
+		msg := fmt.Sprintf("rule(...) function not found in rule file: %s", rulePath)
+		log.Error(msg)
+		return runtimeTestcase(inputFilePath, durationSeconds, msg), nil
 	}
 
 	res, err := ruleFunction(sobek.Undefined(), vm.ToValue(data))
-
-	duration := time.Since(startTime)
-	var failure *Failure = nil
+	duration = time.Since(startTime)
+	durationSeconds = float64(duration.Nanoseconds()) / 1e9
 
 	if err != nil {
-		errorMessage := fmt.Sprintf("Error evaluating javascript rule %v for inputfile %v: %v", rulePath, inputFilePath, err)
-		log.Error(errorMessage)
-
-		failure = &Failure{
-			Message: errorMessage,
-			Type:    "RuntimeError",
-		}
-
-		testcase := &Testcase{
-			Name:    inputFilePath,
-			Time:    float64(duration.Nanoseconds()) / 1e9, // convert to seconds
-			Failure: failure,
-			Skipped: nil,
-		}
-		return testcase, nil
+		msg := fmt.Sprintf("Error evaluating javascript rule %v for inputfile %v: %v", rulePath, inputFilePath, err)
+		log.Error(msg)
+		return runtimeTestcase(inputFilePath, durationSeconds, msg), nil
 	}
 
-	rs := res.Export().(map[string]interface{})
+	exported := res.Export()
+	rs, ok := exported.(map[string]interface{})
+	if !ok {
+		msg := fmt.Sprintf("Invalid result from javascript rule %s for inputfile %s: expected object, got %T", rulePath, inputFilePath, exported)
+		log.Error(msg)
+		return runtimeTestcase(inputFilePath, durationSeconds, msg), nil
+	}
 
 	log.Debugf("Result: %v", rs)
-	result := rs["allow"].(bool)
-	errors := rs["errors"].([]interface{})
-	if !result {
-		myErrors := make([]string, 0)
-		for _, err := range errors {
-			//log.Warnf("Rule failed: %s", err)
-			myErrors = append(myErrors, fmt.Sprintf("%s", err))
-		}
-		failure = &Failure{
-			Message: strings.Join(myErrors, "\n"),
-			Type:    "AssertionError",
-		}
+	allow, errors, parseErr := parseRuleResult(rs)
+	if parseErr != nil {
+		msg := fmt.Sprintf("Invalid result from javascript rule %s for inputfile %s: %v", rulePath, inputFilePath, parseErr)
+		log.Error(msg)
+		return runtimeTestcase(inputFilePath, durationSeconds, msg), nil
 	}
+
 	testcase := &Testcase{
 		Name:    inputFilePath,
-		Time:    float64(duration.Nanoseconds()) / 1e9, // convert to seconds
-		Failure: failure,
+		Time:    durationSeconds,
+		Failure: failureFromRuleResult(allow, errors),
 		Skipped: nil,
 	}
 	return testcase, nil

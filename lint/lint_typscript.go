@@ -124,44 +124,50 @@ func evalTestcase_Typescript(rulePath string, inputFilePath string, ruleNumber s
 	allowedRoot := resolveAllowedRoot(modelSourcePath)
 	vm := setupJavascriptVM(workingDirectory, allowedRoot)
 	_, err = vm.RunString(ruleContent)
+	duration := time.Since(startTime)
+	durationSeconds := float64(duration.Nanoseconds()) / 1e9
 	if err != nil {
-		panic(err)
+		msg := fmt.Sprintf("Error loading typescript rule %s for inputfile %s: %v", rulePath, inputFilePath, err)
+		log.Error(msg)
+		return runtimeTestcase(inputFilePath, durationSeconds, msg), nil
 	}
 
 	ruleFunction, ok := sobek.AssertFunction(vm.Get("rule"))
 	if !ok {
-		panic("rule(...) function not found in rule file: " + rulePath)
+		msg := fmt.Sprintf("rule(...) function not found in rule file: %s", rulePath)
+		log.Error(msg)
+		return runtimeTestcase(inputFilePath, durationSeconds, msg), nil
 	}
 
 	res, err := ruleFunction(sobek.Undefined(), vm.ToValue(data))
+	duration = time.Since(startTime)
+	durationSeconds = float64(duration.Nanoseconds()) / 1e9
 	if err != nil {
-		panic(err)
+		msg := fmt.Sprintf("Error evaluating typescript rule %v for inputfile %v: %v", rulePath, inputFilePath, err)
+		log.Error(msg)
+		return runtimeTestcase(inputFilePath, durationSeconds, msg), nil
 	}
 
-	rs := res.Export().(map[string]interface{})
-
-	duration := time.Since(startTime)
-
-	var failure *Failure = nil
+	exported := res.Export()
+	rs, ok := exported.(map[string]interface{})
+	if !ok {
+		msg := fmt.Sprintf("Invalid result from typescript rule %s for inputfile %s: expected object, got %T", rulePath, inputFilePath, exported)
+		log.Error(msg)
+		return runtimeTestcase(inputFilePath, durationSeconds, msg), nil
+	}
 
 	log.Debugf("Result: %v", rs)
-	result := rs["allow"].(bool)
-	errors := rs["errors"].([]interface{})
-	if !result {
-		myErrors := make([]string, 0)
-		for _, err := range errors {
-			//log.Warnf("Rule failed: %s", err)
-			myErrors = append(myErrors, fmt.Sprintf("%s", err))
-		}
-		failure = &Failure{
-			Message: strings.Join(myErrors, "\n"),
-			Type:    "AssertionError",
-		}
+	allow, errors, parseErr := parseRuleResult(rs)
+	if parseErr != nil {
+		msg := fmt.Sprintf("Invalid result from typescript rule %s for inputfile %s: %v", rulePath, inputFilePath, parseErr)
+		log.Error(msg)
+		return runtimeTestcase(inputFilePath, durationSeconds, msg), nil
 	}
+
 	testcase := &Testcase{
 		Name:    inputFilePath,
-		Time:    float64(duration.Nanoseconds()) / 1e9, // convert to seconds
-		Failure: failure,
+		Time:    durationSeconds,
+		Failure: failureFromRuleResult(allow, errors),
 		Skipped: nil,
 	}
 	return testcase, nil
@@ -253,29 +259,9 @@ func runTypescriptTestCases(rule Rule) error {
 	}
 
 	for _, testCase := range testCases {
-		var input map[string]interface{}
-		var allow bool
-
-		// Handle different map types based on YAML parser
-		switch tcMap := testCase.(type) {
-		case map[interface{}]interface{}:
-			// For yaml.v2
-			input = convertToStringKeyMap(tcMap["input"].(map[interface{}]interface{}))
-			allow = tcMap["allow"].(bool)
-		case map[string]interface{}:
-			// For yaml.v3
-			inputVal := tcMap["input"]
-			switch inputMap := inputVal.(type) {
-			case map[interface{}]interface{}:
-				input = convertToStringKeyMap(inputMap)
-			case map[string]interface{}:
-				input = inputMap
-			default:
-				return fmt.Errorf("unexpected input type: %T", inputVal)
-			}
-			allow = tcMap["allow"].(bool)
-		default:
-			return fmt.Errorf("unexpected testCase type: %T", testCase)
+		input, allow, name, err := parseRuleTestCase(testCase)
+		if err != nil {
+			return err
 		}
 
 		// Use the directory containing the rule file as the working directory
@@ -283,49 +269,37 @@ func runTypescriptTestCases(rule Rule) error {
 		vm := setupJavascriptVM(workingDirectory, workingDirectory)
 		_, err = vm.RunString(ruleContent)
 		if err != nil {
-			panic(err)
+			return fmt.Errorf("failed to load typescript rule %s: %w", rule.Path, err)
 		}
 
 		ruleFunction, ok := sobek.AssertFunction(vm.Get("rule"))
 		if !ok {
-			panic("rule(...) function not found")
+			return fmt.Errorf("rule(...) function not found in %s", rule.Path)
 		}
 
 		res, err := ruleFunction(sobek.Undefined(), vm.ToValue(input))
 		if err != nil {
-			panic(err)
+			return fmt.Errorf("FAIL %s: rule() raised error: %w", name, err)
 		}
 
-		rs := res.Export().(map[string]interface{})
+		exported := res.Export()
+		rs, ok := exported.(map[string]interface{})
+		if !ok {
+			return fmt.Errorf("FAIL %s: rule returned unexpected type %T", name, exported)
+		}
 
-		result := rs["allow"].(bool)
-		errors := rs["errors"].([]interface{})
-
-		// Get the test case name
-		var name string
-		switch tcMap := testCase.(type) {
-		case map[interface{}]interface{}:
-			if n, ok := tcMap["name"].(string); ok {
-				name = n
-			} else {
-				name = "unnamed test"
-			}
-		case map[string]interface{}:
-			if n, ok := tcMap["name"].(string); ok {
-				name = n
-			} else {
-				name = "unnamed test"
-			}
+		result, errors, parseErr := parseRuleResult(rs)
+		if parseErr != nil {
+			return fmt.Errorf("FAIL %s: %w", name, parseErr)
 		}
 
 		if result != allow {
-			for _, error := range errors {
-				log.Errorf("Error: %s", error)
+			for _, errorMsg := range errors {
+				log.Errorf("Error: %s", errorMsg)
 			}
 			return fmt.Errorf("FAIL %s: Expected %v, got: %v", name, allow, result)
-		} else {
-			log.Infof("PASS  %s ", name)
 		}
+		log.Infof("PASS  %s ", name)
 	}
 
 	return nil

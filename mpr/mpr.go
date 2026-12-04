@@ -225,13 +225,18 @@ func getMxModules(units []MxUnit) []MxModule {
 	modules := make([]MxModule, 0)
 	for _, unit := range units {
 		if unit.ContainmentName == "Modules" {
+			name, ok := unit.Contents["Name"].(string)
+			if !ok {
+				log.Warningf("Skipping module unit %s: missing or non-string Name", unit.UnitID)
+				continue
+			}
 			fromAppStore, _ := unit.Contents["FromAppStore"].(bool)
 			appStoreVersion, _ := unit.Contents["AppStoreVersion"].(string)
 			appStoreGuid, _ := unit.Contents["AppStoreGuid"].(string)
 			appStoreVersionGuid, _ := unit.Contents["AppStoreVersionGuid"].(string)
 			appStorePackageId, _ := unit.Contents["AppStorePackageId"].(string)
 			myModule := MxModule{
-				Name:                unit.Contents["Name"].(string),
+				Name:                name,
 				ID:                  unit.UnitID,
 				FromAppStore:        fromAppStore,
 				AppStoreVersion:     appStoreVersion,
@@ -250,8 +255,13 @@ func getMxFolders(units []MxUnit) ([]MxFolder, error) {
 	for _, unit := range units {
 		if unit.ContainmentName == "Folders" || unit.ContainmentName == "Modules" {
 			log.Debugf("Unit: %v", unit.ContainmentName)
+			name, ok := unit.Contents["Name"].(string)
+			if !ok {
+				log.Warningf("Skipping folder/module unit %s: missing or non-string Name", unit.UnitID)
+				continue
+			}
 			myFolder := MxFolder{
-				Name:     unit.Contents["Name"].(string),
+				Name:     name,
 				ID:       unit.UnitID,
 				ParentID: unit.ContainerID,
 			}
@@ -525,21 +535,23 @@ func getMxDocuments(units []MxUnit, folders []MxFolder) ([]MxDocument, error) {
 	for _, unit := range units {
 		if Contains(documentTypes, unit.ContainmentName) {
 			log.Debugf("Unit: %v", unit.ContainmentName)
-			var name = ""
-			if unit.Contents["Name"] != nil {
-				name = unit.Contents["Name"].(string)
+			name, _ := unit.Contents["Name"].(string)
+			docType, ok := unit.Contents["$Type"].(string)
+			if !ok || docType == "" {
+				log.Warningf("Skipping document unit %s: missing or non-string $Type", unit.UnitID)
+				continue
 			}
 
 			myDocument := MxDocument{
 				Name:               name,
-				Type:               unit.Contents["$Type"].(string),
+				Type:               docType,
 				Path:               getMxDocumentPath(unit.ContainerID, folders),
 				OriginalFolderPath: getMxDocumentOriginalPath(unit.ContainerID, folders),
 				Attributes:         unit.Contents,
 				ContentsHash:       unit.ContentsHash,
 			}
 
-			if unit.Contents["$Type"] == microflowDocumentType {
+			if docType == microflowDocumentType {
 				addMicroflowPseudocode(myDocument.Name, unit.Contents)
 			}
 			documents = append(documents, myDocument)
